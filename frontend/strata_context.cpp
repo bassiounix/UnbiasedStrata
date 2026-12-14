@@ -5,6 +5,11 @@
 
 #include "strata_context.hpp"
 #include "engine.hpp"
+#include "hy4_vocab.hpp"
+#include "inkling.hpp"
+#ifdef STRATA_INKLING_PACK
+#include "inkling_vocab.hpp"
+#endif
 #include "literals.hpp"
 #include "picture_cache.hpp"
 
@@ -21,6 +26,7 @@
 #include "llama.h"
 #include "log.h"
 #include "gguf.h"
+#include "ggml-cpp.h"
 #include "ggml-backend.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -34,16 +40,25 @@
 #include <cinttypes>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <set>
 #include <chrono>
 #include <thread>
+#include <map>
 #include <unistd.h>
 
 using strata_frontend::Engine;
 using strata_frontend::EngineLine;
 
 namespace {
+
+// Hy4's template accepts three effort strings (Strata terminal/serve/hy4_dialect.py).
+std::string hy4_effort(const std::string & effort) {
+    if (effort == "none" || effort == "no_think" || effort == "off" || effort == "disabled" || effort == "false") return "no_think";
+    if (effort == "max" || effort == "xhigh" || effort == "maximum") return "max";
+    return "high";
+}
 
 // how long update_slots() waits for an engine line before returning to the queue (which then sees cancels)
 constexpr int ENGINE_POLL_MS = 20;
@@ -203,10 +218,31 @@ struct strata_context_impl {
     bool                  p_mmproj_gpu = false;
     strata_frontend::PictureCache pictures; // encoded rows per picture (--picture-cache N; 64 pictures, 1 GiB)
 
+    // --mmproj-swap: the encoder on the GPU only while pictures arrive. The first picture that is not in the picture
+    // cache makes the engine give back swap_mib of its expert cache (CACHE <MiB>) and starts the worker
+    // (vision_worker.cpp, the encoder with CUDA in its own process) in that VRAM; swap_idle_s after the last encoded
+    // picture the worker is stopped and the cache takes the VRAM back (CACHE 0). mctx, the CPU encoder, still
+    // prepares every picture (its id, rows and grid) and encodes it when the worker cannot.
+    std::string              swap_worker;           // the worker's executable; empty: no swap
+    std::string              swap_vocab;            // a GGUF whose vocabulary the worker's llama.cpp reads
+    std::string              swap_mmproj;
+    int                      swap_mib = 1280;
+    int                      swap_idle_s = 120;
+    int                      swap_max_tokens = 0, swap_min_tokens = 0; // what mctx was given: the same rows from both
+    std::unique_ptr<Engine>  worker;                // queue thread only
+    bool                     swap_refused = false;  // the engine cannot resize its cache: the CPU from now on
+    std::atomic<bool>        swap_is_up{false};
+    std::atomic<int64_t>     swap_last_ms{0};
+    std::thread              swap_timer;
+    mutable std::mutex                        raw_m; // the pictures as sent, by mtmd's id, until their rows are cached
+    mutable std::map<std::string, raw_buffer> raw;
+    mutable std::deque<std::string>           raw_order;
+
     // the texts of the vocabulary's control tokens and marker-like added tokens: inside a message they are text
     // (literals.hpp, USTRAT-14)
     strata_frontend::Literals literals;
 
+    bool                         inkling_chat = false;
     server_chat_params           chat_params;
     std::map<std::string, bool>  chat_caps;
     std::vector<llama_logit_bias> logit_bias_eog; // empty: the engine applies logit bias itself
@@ -221,7 +257,13 @@ struct strata_context_impl {
     std::string              engine_exe;
     std::vector<std::string> engine_args;
     bool                     engine_is_poly = false;
+    bool                     engine_is_qwen4 = false;
+    bool                     engine_is_hy4 = false;
+    bool                     engine_is_ik2 = false;
+    bool                     engine_is_inkling_metal = false;
+
     long long                n_ctx = 0;
+    std::atomic<bool>        stopping{false};
     std::atomic<bool>        engine_dead{false};
 
     Slot slot;   // the request on the engine
@@ -440,6 +482,14 @@ struct strata_context_impl {
         }
     }
 
+    const char * engine_name() const {
+        if (engine_is_hy4) return "strata-hy4";
+        if (engine_is_inkling_metal) return "strata-inkling";
+        if (engine_is_ik2) return "strata-ik2";
+        if (engine_is_qwen4) return "strata-poly-qwen4";
+        return engine_is_poly ? "strata-poly" : "strata";
+    }
+
     // ---- queue callbacks -------------------------------------------------------------------------------------------
 
     void send_error(int id_task, const std::string & error, enum error_type type, int32_t n_prompt_tokens = 0) {
@@ -508,6 +558,9 @@ struct strata_context_impl {
     // mirrors update_slots in server-context.cpp: called by the queue after each round of tasks
     void update_slots() {
         if (!slot.active()) {
+            if (worker && Engine::now_ms() - swap_last_ms.load() >= (int64_t) swap_idle_s * 1000) {
+                swap_down("no picture for " + std::to_string(swap_idle_s) + " s");
+            }
             return;
         }
         // keep the loop coming back while a request runs
@@ -601,10 +654,12 @@ struct strata_context_impl {
             send_error(t, "the prompt is empty", ERROR_TYPE_INVALID_REQUEST);
             return;
         }
-        const long long room = n_ctx - n_prompt - ENGINE_CONTEXT_RESERVE;
+        // Both Hy4 backends reserve one position in their native serve loop.
+        const int reserve = engine_is_hy4 ? 1 : ENGINE_CONTEXT_RESERVE;
+        const long long room = n_ctx - n_prompt - reserve;
         if (room <= 0) {
             send_error(t, string_format("the request exceeds the available context size: %d prompt tokens, context %lld (%d kept back)",
-                                        n_prompt, n_ctx, ENGINE_CONTEXT_RESERVE), ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                                        n_prompt, n_ctx, reserve), ERROR_TYPE_EXCEED_CONTEXT_SIZE);
             return;
         }
         // n_predict: -1 and anything past the context become what is left, as llama-server does
@@ -740,8 +795,10 @@ struct strata_context_impl {
         if (s.temp > 0.0f) {
             std::snprintf(b, sizeof b, " temperature=%g", (double) s.temp); h += b;
             if (s.top_p > 0.0f && s.top_p < 1.0f) { std::snprintf(b, sizeof b, " top_p=%g", (double) s.top_p); h += b; }
-            // strata's sampled path takes top_k in 1..64; 0 means "whole vocabulary" to llama.cpp
-            int32_t top_k = s.top_k <= 0 ? 64 : std::min<int32_t>(s.top_k, 64);
+            // Hy4 supports the whole vocabulary. Inkling bounds sampling to its candidate buffer.
+            int32_t top_k = std::max<int32_t>(0, s.top_k);
+            if (engine_is_inkling_metal && top_k == 0) top_k = 128;
+            if (!engine_is_hy4 && !engine_is_ik2 && !engine_is_inkling_metal) top_k = top_k == 0 ? 64 : std::min<int32_t>(top_k, 64);
             std::snprintf(b, sizeof b, " top_k=%d", top_k); h += b;
             if (s.min_p > 0.0f) { std::snprintf(b, sizeof b, " min_p=%g", (double) s.min_p); h += b; }
             if (s.seed != LLAMA_DEFAULT_SEED) { std::snprintf(b, sizeof b, " seed=%u", s.seed); h += b; }
@@ -753,7 +810,7 @@ struct strata_context_impl {
                           (double) s.penalty_repeat, (double) s.penalty_freq, (double) s.penalty_present);
             h += b;
         }
-        if (!s.logit_bias.empty() && !engine_is_poly) {
+        if (!s.logit_bias.empty() && !engine_is_poly && !engine_is_hy4) {
             std::string lb = " logit_bias=";
             for (size_t i = 0; i < s.logit_bias.size(); ++i) {
                 if (i) lb += ',';
@@ -782,6 +839,7 @@ struct strata_context_impl {
     // <|image_pad|> token (a model family whose picture placeholders this front end does not know yet).
     bool init_vision(const common_params & p, std::string & err) {
         int32_t proj_width = 0;
+        std::string projector_type;
         {
             gguf_init_params gp{ /* no_alloc */ true, /* ctx */ nullptr };
             gguf_context * gg = gguf_init_from_file(p.mmproj.path.c_str(), gp);
@@ -792,6 +850,10 @@ struct strata_context_impl {
             const int64_t k = gguf_find_key(gg, "clip.vision.projection_dim");
             if (k >= 0) {
                 proj_width = (int32_t) gguf_get_val_u32(gg, k);
+            }
+            const int64_t type_key = gguf_find_key(gg, "clip.vision.projector_type");
+            if (type_key >= 0 && gguf_get_kv_type(gg, type_key) == GGUF_TYPE_STRING) {
+                projector_type = gguf_get_val_str(gg, type_key);
             }
             gguf_free(gg);
         }
@@ -815,9 +877,15 @@ struct strata_context_impl {
                                 proj_width, want, p.mmproj.path.c_str());
             return false;
         }
-        const llama_tokens pad = common_tokenize(vocab, "<|image_pad|>", false, true);
+        const bool inkling = std::string_view(arch) == "inkling2" || std::string_view(arch) == "inkling2_loop";
+        if (inkling != (projector_type == "inkling2v")) {
+            err = "the vision projector type " + projector_type + " does not match the model architecture " + arch;
+            return false;
+        }
+        const char * pad_text = inkling ? "<|unused_200054|>" : "<|image_pad|>";
+        const llama_tokens pad = common_tokenize(vocab, pad_text, false, true);
         if (pad.size() != 1) {
-            err = "the model has no <|image_pad|> token; pictures are supported for the Qwen family only so far";
+            err = std::string("the model has no image placeholder token ") + pad_text;
             return false;
         }
         if (p.mmproj_use_gpu && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) == nullptr) {
@@ -858,6 +926,13 @@ struct strata_context_impl {
         vision_width = proj_width;
         image_pad_id = pad[0];
         p_mmproj_gpu = p.mmproj_use_gpu;
+        swap_mmproj     = p.mmproj.path;
+        swap_max_tokens = cp.image_max_tokens;
+        swap_min_tokens = p.image_min_tokens > 0 ? p.image_min_tokens : 0;
+        if (!swap_worker.empty()) {
+            LOG_INF("vision swap: pictures are encoded on the GPU by %s, in %d MiB the expert cache gives up while they arrive "
+                    "(given back after %d s without one)\n", swap_worker.c_str(), swap_mib, swap_idle_s);
+        }
         LOG_INF("vision: %s, rows of %d, encoder on the %s (%d CPU threads), at most %d rows a picture, image_pad=%d\n",
                 p.mmproj.path.c_str(), vision_width, cp.use_gpu ? "GPU" : "CPU", cp.n_threads, cp.image_max_tokens, image_pad_id);
         LOG_INF("vision: the rows of the last %zu pictures (%zu MiB at most) are kept for the turns that resend them\n",
@@ -969,13 +1044,183 @@ struct strata_context_impl {
         }
         const auto t0 = std::chrono::steady_clock::now();
         strata_frontend::PictureRows rows;
-        if (!encode_rows(ch, index, rows, err)) {
+        bool swapped = false;
+        if (!swap_worker.empty()) {
+            std::string why;
+            swapped = encode_rows_swap(ch, index, rows, why);
+            if (!swapped) {
+                SRV_WRN("task %d: picture %d: the GPU encoder did not run (%s); encoding on the CPU\n", task_id, index, why.c_str());
+            }
+        }
+        if (!swapped && !encode_rows(ch, index, rows, err)) {
             return nullptr;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         SRV_INF("task %d: picture %d: %d rows (%dx%d) encoded in %.0f ms on the %s\n", task_id, index, rows.n_tok, rows.nx, rows.ny, ms,
-                p_mmproj_gpu ? "GPU" : "CPU");
+                swapped ? "GPU (swap)" : p_mmproj_gpu ? "GPU" : "CPU");
+        {
+            std::lock_guard<std::mutex> lk(raw_m);
+            raw.erase(key);
+        }
         return pictures.put(key, std::move(rows));
+    }
+
+    // ---- --mmproj-swap ----------------------------------------------------------------------------------------------
+
+    // The request's pictures as sent, kept by the id mtmd gave each chunk: the worker reads the file, not mctx's
+    // prepared picture. `files` are the chunks' pictures in order (one chunk a picture; a tiled encoder is refused
+    // later anyway).
+    void remember_raw(const server_tokens & toks, const std::vector<raw_buffer> & files) const {
+        if (swap_worker.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(raw_m);
+        size_t k = 0;
+        for (size_t i = 0; i < toks.size();) {
+            if (toks[i] != LLAMA_TOKEN_NULL) {
+                ++i;
+                continue;
+            }
+            const mtmd_input_chunk * ch = toks.find_chunk(i).get();
+            const std::string id = chunk_id(ch);
+            if (k < files.size() && !id.empty() && raw.find(id) == raw.end()) {
+                raw[id] = files[k];
+                raw_order.push_back(id);
+                while (raw_order.size() > 64) {
+                    raw.erase(raw_order.front());
+                    raw_order.pop_front();
+                }
+            }
+            ++k;
+            i += mtmd_input_chunk_get_n_tokens(ch);
+        }
+    }
+
+    // The worker running in VRAM the engine gave back. Called between requests (launch), so the engine is idle.
+    bool swap_up(std::string & err) {
+        if (worker && worker->alive()) {
+            return true;
+        }
+        if (worker) {
+            swap_down("the GPU encoder exited");
+        }
+        if (swap_refused) {
+            err = "the engine keeps its expert cache";
+            return false;
+        }
+        const int64_t t0 = Engine::now_ms();
+        std::string reply;
+        if (!engine.command("CACHE " + std::to_string(swap_mib), "CACHE", reply, err, 120000)) {
+            swap_refused = true; // (an engine without CACHE, or a cache that cannot change size)
+            return false;
+        }
+        const int64_t t1 = Engine::now_ms();
+        std::vector<std::string> args = {swap_worker, "--mmproj", swap_mmproj, "--model", swap_vocab, "--threads", "4"};
+        if (swap_max_tokens > 0) { args.push_back("--image-max-tokens"); args.push_back(std::to_string(swap_max_tokens)); }
+        if (swap_min_tokens > 0) { args.push_back("--image-min-tokens"); args.push_back(std::to_string(swap_min_tokens)); }
+        worker = std::make_unique<Engine>();
+        if (!worker->start(swap_worker, args, err) || !worker->wait_ready(err, 120)) {
+            swap_down("the GPU encoder did not start");
+            return false;
+        }
+        if (worker->max_context() != vision_width) {
+            err = string_format("the GPU encoder's rows are %lld wide, not %d", worker->max_context(), vision_width);
+            swap_down("the GPU encoder does not match");
+            return false;
+        }
+        swap_is_up = true;
+        swap_last_ms = Engine::now_ms();
+        LOG_INF("vision swap: the expert cache gave %d MiB in %lld ms (%s); the GPU encoder started in %lld ms\n", swap_mib,
+                (long long) (t1 - t0), reply.c_str(), (long long) (Engine::now_ms() - t1));
+        return true;
+    }
+
+    // The worker stopped (its exit frees its VRAM) and the expert cache at its full size again. The engine must be
+    // idle: between requests.
+    void swap_down(const std::string & why) {
+        if (worker) {
+            worker->quit();
+            worker.reset();
+        }
+        swap_is_up = false;
+        std::string reply, err;
+        if (!engine.alive() || engine.busy()) {
+            return;
+        }
+        if (engine.command("CACHE 0", "CACHE", reply, err, 120000)) {
+            LOG_INF("vision swap: %s: the GPU encoder stopped, the expert cache has its VRAM back (%s)\n", why.c_str(), reply.c_str());
+        } else {
+            SRV_WRN("vision swap: %s: the expert cache did not grow back: %s\n", why.c_str(), err.c_str());
+        }
+    }
+
+    // one picture's rows from the worker; false (and `rows` untouched) when the CPU encoder has to do it
+    bool encode_rows_swap(const mtmd_input_chunk * ch, int index, strata_frontend::PictureRows & rows, std::string & err) {
+        raw_buffer bytes;
+        {
+            std::lock_guard<std::mutex> lk(raw_m);
+            const auto it = raw.find(chunk_id(ch));
+            if (it == raw.end()) {
+                err = "the picture's file was not kept";
+                return false;
+            }
+            bytes = it->second;
+        }
+        const int32_t n_tok = (int32_t) mtmd_input_chunk_get_n_tokens(ch);
+        const mtmd_image_tokens * it = mtmd_input_chunk_get_tokens_image(ch);
+        int32_t nx = 0, ny = 0;
+        if (it == nullptr || n_tok < 1 || !picture_grid(it, n_tok, nx, ny)) {
+            err = string_format("picture %d: %d rows are not a grid", index, n_tok);
+            return false;
+        }
+        if (!swap_up(err)) {
+            return false;
+        }
+        char name[] = "/tmp/unbiased-strata-picture-XXXXXX";
+        const int fd = ::mkstemp(name);
+        if (fd < 0) {
+            err = "cannot create the picture file";
+            return false;
+        }
+        std::FILE * f = ::fdopen(fd, "wb");
+        const bool wrote = f != nullptr && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        if (f != nullptr) { std::fclose(f); } else { ::close(fd); }
+        const std::string rows_name = std::string(name) + ".rows";
+        std::string reply;
+        bool ok = wrote && worker->command(std::string("ENC ") + name + " " + rows_name, "OK", reply, err, 120000);
+        ::unlink(name);
+        if (!wrote) {
+            err = "cannot write the picture file";
+        }
+        long n = 0;
+        std::vector<float> embd;
+        if (ok) {
+            std::sscanf(reply.c_str(), "OK %ld", &n);
+            if (n != n_tok) {
+                err = string_format("the GPU encoder made %ld rows, the CPU one's plan is %d", n, n_tok);
+                ok = false;
+            }
+        }
+        if (ok) {
+            embd.resize((size_t) n_tok * (size_t) vision_width);
+            std::FILE * r = std::fopen(rows_name.c_str(), "rb");
+            ok = r != nullptr && std::fread(embd.data(), sizeof(float), embd.size(), r) == embd.size();
+            if (r != nullptr) { std::fclose(r); }
+            if (!ok) {
+                err = "cannot read the GPU encoder's rows";
+            }
+        }
+        ::unlink(rows_name.c_str());
+        swap_last_ms = Engine::now_ms();
+        if (!ok) {
+            return false;
+        }
+        rows.n_tok = n_tok;
+        rows.nx    = nx;
+        rows.ny    = ny;
+        rows.width = vision_width;
+        rows.embd  = std::move(embd);
+        return true;
     }
 
     // the projector's output for one chunk
@@ -1141,9 +1386,12 @@ struct strata_context_impl {
             } else {
                 result.text_to_send = "";
             }
-            if (slot.task->params.stream) {
-                send_partial_response(slot, result, false, false);
-            }
+        } else {
+            // A token can end mid-character. Its ID is ready even while its text is buffered.
+            result.text_to_send.clear();
+        }
+        if (slot.task->params.stream && (!incomplete || slot.task->params.return_tokens)) {
+            send_partial_response(slot, result, false, false);
         }
 
         if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
@@ -1380,7 +1628,7 @@ struct strata_context_impl {
                 {"vocab_type",  llama_vocab_type(vocab)},
                 {"n_vocab",     llama_vocab_n_tokens(vocab)},
                 {"n_ctx",       n_ctx},
-                {"engine",      engine_is_poly ? "strata-poly" : "strata"},
+                {"engine",      engine_name()},
             }},
         };
     }
@@ -1461,6 +1709,7 @@ struct strata_context_impl {
             const std::vector<raw_buffer> sub(files.begin() + (long) next_file, files.begin() + (long) (next_file + n_media));
             next_file += n_media;
             server_tokens part = process_mtmd_prompt(mctx, seg, sub, init_opt);
+            remember_raw(part, sub);
             // mtmd adds the BOS this prompt already has
             size_t i = (add_bos && part.size() > 0 && part[0] == llama_vocab_bos(vocab)) ? 1 : 0;
             while (i < part.size()) {
@@ -1512,6 +1761,7 @@ struct strata_context_impl {
                 inputs.push_back(tokenize_prompt(prompt.get<std::string>(), plain, files));
             } else if (res_type != TASK_RESPONSE_TYPE_NONE && mctx != nullptr) {
                 inputs.push_back(process_mtmd_prompt(mctx, prompt.get<std::string>(), files, init_opt));
+                remember_raw(inputs.back(), files);
             } else {
                 inputs = tokenize_input_prompts(vocab, mctx, prompt, true, true, init_opt);
             }
@@ -1523,6 +1773,23 @@ struct strata_context_impl {
             task.id     = rd.get_new_id();
             task.tokens = std::move(inputs[0]);
             task.params = server_schema::eval_llama_cmpl_schema(vocab, params, logit_bias_eog, data);
+            if (engine_is_hy4 && (!task.params.sampling.logit_bias.empty() || data.value("ignore_eos", false))) {
+                throw std::invalid_argument("Hy4 does not implement logit_bias or ignore_eos");
+            }
+            if (engine_is_ik2 || engine_is_inkling_metal) {
+                const auto & s = task.params.sampling;
+                if (!s.logit_bias.empty() || data.value("ignore_eos", false)) {
+                    throw std::invalid_argument("Inkling does not implement logit_bias or ignore_eos");
+                }
+                if (engine_is_ik2 && s.penalty_last_n != 0 &&
+                    (s.penalty_repeat != 1.0f || s.penalty_present != 0.0f || s.penalty_freq != 0.0f)) {
+                    throw std::invalid_argument("Inkling CUDA does not implement repetition, presence, or frequency penalties");
+                }
+                const int limit = engine_is_ik2 ? 1000 : 128;
+                if (s.top_k > limit) {
+                    throw std::invalid_argument("Inkling top_k exceeds the engine limit of " + std::to_string(limit));
+                }
+            }
             if (task.params.n_cmpl > 1) {
                 throw std::invalid_argument("n > 1 is not supported by this server");
             }
@@ -1540,12 +1807,13 @@ struct strata_context_impl {
             return res;
         }
 
+        const auto should_stop = [this, &req] { return stopping.load() || req.should_stop(); };
         const bool stream = json_value(data, "stream", false);
 
         if (!stream) {
             // rd.wait_for_all, but past the empty results wake_readers sends while the request is in flight
             while (rd.has_next()) {
-                auto result = rd.next(req.should_stop);
+                auto result = rd.next(should_stop);
                 if (result == nullptr) {
                     return res; // connection closed
                 }
@@ -1554,7 +1822,7 @@ struct strata_context_impl {
                     return res;
                 }
                 if (dynamic_cast<server_task_result_cmpl_final*>(result.get()) == nullptr) {
-                    if (req.should_stop()) {
+                    if (should_stop()) {
                         return res; // connection closed (the reader's destructor cancels the task)
                     }
                     continue;
@@ -1566,9 +1834,9 @@ struct strata_context_impl {
         }
 
         // streaming: the first error is a plain (non-stream) error response, as OpenAI does
-        auto first_result = rd.next(req.should_stop);
+        auto first_result = rd.next(should_stop);
         if (first_result == nullptr) {
-            GGML_ASSERT(req.should_stop());
+            GGML_ASSERT(should_stop());
             return res;
         }
         if (first_result->is_error()) {
@@ -1592,14 +1860,14 @@ struct strata_context_impl {
         }
         res->status       = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval, last_write = ggml_time_ms()](std::string & output) mutable -> bool {
+        res->set_next([this, res_this = res.get(), res_type, sse_ping_interval, last_write = ggml_time_ms()](std::string & output) mutable -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({{"event", "error"}, {"data", res_json}});
                 }
                 return format_oai_sse(json {{ "error", res_json }});
             };
-            auto effective_should_stop = [&res_this]() { return res_this->should_stop(); };
+            auto effective_should_stop = [this, res_this]() { return stopping.load() || res_this->should_stop(); };
 
             try {
                 if (effective_should_stop()) {
@@ -1694,9 +1962,46 @@ bool strata_context::start_engine(const common_params & params, const std::strin
     impl->engine_args = engine_args;
     impl->engine_is_poly = engine_exe.find("strata-poly") != std::string::npos;
 
+    impl->engine_is_qwen4 = std::filesystem::path(engine_exe).filename() == "strata-poly-qwen4";
+    const std::filesystem::path checkpoint(params.model.path);
+    const bool is_pack = checkpoint.extension() == ".strata";
+#ifdef STRATA_INKLING_PACK
+    if (is_pack && !identify_inkling_pack(checkpoint.string(), impl->engine_is_inkling_metal, err)) return false;
+#endif
+    impl->engine_is_hy4 = is_pack && !impl->engine_is_inkling_metal;
     std::vector<std::string> argv;
     argv.push_back(engine_exe);
     argv.push_back("--serve");
+    if (is_pack || impl->engine_is_qwen4) {
+        // The child must execute the same pack whose vocabulary the front end reads.
+        for (size_t i = 0; i < engine_args.size(); ++i) {
+            if ((engine_args[i] == "--model" || engine_args[i] == "--native") &&
+                (i + 1 == engine_args.size() || engine_args[i + 1] != checkpoint)) {
+                err = "-m selects the checkpoint for both the front end and the runner";
+                return false;
+            }
+        }
+    }
+    if (impl->engine_is_qwen4 && std::find(engine_args.begin(), engine_args.end(), "--model") == engine_args.end()) {
+        argv.insert(argv.end(), {"--model", checkpoint.string()});
+    }
+    if (impl->engine_is_inkling_metal) {
+        argv.insert(argv.end(), {"--native", checkpoint.string()});
+    }
+    if (impl->engine_is_hy4) {
+#ifndef STRATA_HY4_VOCAB
+        err = "rebuild the front end with libzstd development files to read .strata checkpoints";
+        return false;
+#endif
+        if (!params.mmproj.path.empty()) {
+            err = "Hy4 text serving accepts a text checkpoint and its Engram shard";
+            return false;
+        }
+        argv.insert(argv.end(), {"--model", checkpoint.string()});
+        if (std::find(engine_args.begin(), engine_args.end(), "--engram") == engine_args.end()) {
+            argv.insert(argv.end(), {"--engram", (checkpoint.parent_path() / "Hy4-Flash-Engram-Q8.strata").string()});
+        }
+    }
     for (const auto & a : engine_args) {
         argv.push_back(a);
     }
@@ -1705,6 +2010,13 @@ bool strata_context::start_engine(const common_params & params, const std::strin
 
 void strata_context::set_picture_cache(size_t entries, size_t bytes) {
     impl->pictures.configure(entries, bytes);
+}
+
+void strata_context::set_mmproj_swap(const std::string & worker_exe, const std::string & vocab_gguf, int mib, int idle_s) {
+    impl->swap_worker = worker_exe;
+    impl->swap_vocab  = vocab_gguf;
+    impl->swap_mib    = mib;
+    impl->swap_idle_s = idle_s;
 }
 
 void strata_context::set_prefix_file(const std::string & name) {
@@ -1721,27 +2033,77 @@ void strata_context::set_slice_ms(long long ms) {
 
 bool strata_context::load(common_params & params, std::string & err) {
     auto & I = *impl;
+    if (I.engine_is_qwen4) {
+        auto & defaults = params.default_template_kwargs;
+        if (!defaults.count("enable_thinking") && defaults.count("reasoning_effort") &&
+            json::parse(defaults.at("reasoning_effort")) == "off") {
+            defaults["enable_thinking"] = "false";
+        }
+    }
+    if (I.engine_is_hy4) {
+        auto & defaults = params.default_template_kwargs;
+        if (defaults.count("enable_thinking") && defaults.at("enable_thinking") == "false") {
+            defaults["reasoning_effort"] = json("no_think").dump();
+        } else if (defaults.count("reasoning_effort")) {
+            auto effort = json::parse(defaults.at("reasoning_effort"));
+            if (!effort.is_string()) {
+                err = "Hy4 reasoning_effort must be a string";
+                return false;
+            }
+            defaults["reasoning_effort"] = json(hy4_effort(effort.get<std::string>())).dump();
+        }
+    }
     I.params = params;
 
     // the vocabulary and the chat template, from the GGUF's metadata; no tensor is read
     llama_model_params mparams = llama_model_default_params();
     mparams.vocab_only = true;
-    I.model = llama_model_load_from_file(params.model.path.c_str(), mparams);
-    if (I.model == nullptr) {
+#ifdef STRATA_HY4_VOCAB
+    if (I.engine_is_hy4) {
+        I.model = load_hy4_vocab(params.model.path, mparams, err);
+
+    } else
+#endif
+#ifdef STRATA_INKLING_PACK
+    if (I.engine_is_inkling_metal) {
+        I.model = load_inkling_vocab(params.model.path, mparams, err);
+        if (!I.model) return false;
+    } else
+#endif
+    {
+        I.model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    }
+    if (I.model == nullptr && !I.engine_is_hy4) {
         // An architecture this llama.cpp does not know (GLM 5.3 Flash's file says "glm5-next", from neurall's fork)
         // still has an ordinary vocabulary and chat template; the engine, not llama.cpp, runs the tensors. A
         // vocabulary-only load reads nothing architecture-specific, so the name is overridden to one llama.cpp knows.
         LOG_WRN("vocabulary load failed; retrying with general.architecture overridden to \"llama\" (vocabulary only)\n");
-        llama_model_kv_override ov[2] = {};
+        llama_model_kv_override ov[3] = {};
         snprintf(ov[0].key, sizeof(ov[0].key), "%s", "general.architecture");
         ov[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
         snprintf(ov[0].val_str, sizeof(ov[0].val_str), "%s", "llama");
-        ov[1].key[0] = 0;
+        // Inkling 2 uses o200k's Unicode-mark-aware split and whole-piece BPE hits.
+        // The pinned llama.cpp exposes this combination under its Granite embedding pre-tokenizer.
+        gguf_context_ptr meta(gguf_init_from_file(params.model.path.c_str(), {true, nullptr}));
+        auto meta_string = [&](const char * key) -> std::string {
+            int64_t id = meta ? gguf_find_key(meta.get(), key) : -1;
+            return id >= 0 && gguf_get_kv_type(meta.get(), id) == GGUF_TYPE_STRING
+                ? gguf_get_val_str(meta.get(), id) : "";
+        };
+        if (meta_string("general.architecture") == "inkling2" || meta_string("general.architecture") == "inkling2_loop") {
+            const std::string pre = meta_string("tokenizer.ggml.pre");
+            if (pre == "inkling2" || pre == "inkling" || pre == "gpt-4o") {
+                snprintf(ov[1].key, sizeof(ov[1].key), "%s", "tokenizer.ggml.pre");
+                ov[1].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+                snprintf(ov[1].val_str, sizeof(ov[1].val_str), "%s", "granite-embed-multi-97m");
+            }
+        }
+        meta.reset();
         mparams.kv_overrides = ov;
         I.model = llama_model_load_from_file(params.model.path.c_str(), mparams);
     }
     if (I.model == nullptr) {
-        err = "could not read the vocabulary from " + params.model.path;
+        if (err.empty()) err = "could not read the vocabulary from " + params.model.path;
         return false;
     }
     I.vocab      = llama_model_get_vocab(I.model);
@@ -1760,7 +2122,24 @@ bool strata_context::load(common_params & params, std::string & err) {
         common_chat_templates_ptr chat_templates;
         bool enable_thinking = false;
         try {
-            chat_templates = common_chat_templates_init(I.model, params.chat_template);
+            std::string chat_template = params.chat_template;
+            const char * embedded = llama_model_chat_template(I.model, nullptr);
+            const std::string_view source = chat_template.empty() && embedded
+                ? std::string_view(embedded) : std::string_view(chat_template);
+            I.inkling_chat = params.use_jinja && source.find("<|content_invoke_tool_json|>") != source.npos &&
+                             source.find("<|content_thinking|>") != source.npos;
+            if (I.inkling_chat) {
+                if (chat_template.empty()) chat_template = embedded;
+                // The pinned Jinja supports compact JSON separators. The template
+                // already constructs the tool descriptor's fields in sorted order.
+                string_replace_all(chat_template, "tojson(sort_keys=true, ", "tojson(");
+                // Hand the opaque request marker through to mtmd so it consumes the
+                // corresponding file; keep the image in its own Inkling message.
+                string_replace_all(chat_template, "part.type in (\"image\",", "part.type in (\"media_marker\", \"image\",");
+                string_replace_all(chat_template, "\"<|content_image|><|unused_200054|><|end_message|>\"",
+                    "\"<|content_image|>\" ~ (part.text if part.type == 'media_marker' else '<|unused_200054|>') ~ \"<|end_message|>\"");
+            }
+            chat_templates = common_chat_templates_init(I.model, chat_template);
             LOG_INF("chat template, example_format: '%s'\n",
                     common_chat_format_example(chat_templates.get(), params.use_jinja, params.default_template_kwargs).c_str());
             const bool template_supports_thinking = params.use_jinja && common_chat_templates_support_enable_thinking(chat_templates.get());
@@ -1795,6 +2174,9 @@ bool strata_context::load(common_params & params, std::string & err) {
         err = "engine: " + eerr;
         return false;
     }
+    const auto & info = I.engine.info();
+    I.engine_is_inkling_metal = info.count("engine_kind") && info.at("engine_kind") == "inkling-metal";
+    I.engine_is_ik2 = info.count("engine_kind") && info.at("engine_kind") == "ik2";
     I.n_ctx = I.engine.max_context() > 0 ? I.engine.max_context() : params.n_ctx;
     if (I.n_ctx <= 0) {
         err = "the engine did not report its context size and -c was not given";
@@ -1883,6 +2265,20 @@ bool strata_context::load(common_params & params, std::string & err) {
     I.queue_tasks.on_update_slots([this]() {
         impl->update_slots();
     });
+    if (!I.swap_worker.empty() && I.mctx != nullptr) {
+        // the queue runs update_slots only after a task: wake it while the GPU encoder is past its idle time
+        I.swap_timer = std::thread([impl = impl.get()]() {
+            while (!impl->stopping) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (impl->swap_is_up && Engine::now_ms() - impl->swap_last_ms.load() >= (int64_t) impl->swap_idle_s * 1000) {
+                    server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                    task.id = impl->queue_tasks.get_new_id();
+                    impl->queue_tasks.post(std::move(task));
+                }
+            }
+        });
+        I.swap_timer.detach(); // (it only sleeps and posts; terminate() sets `stopping`)
+    }
     I.metrics.init();
     return true;
 }
@@ -1891,10 +2287,22 @@ void strata_context::start_loop() {
     impl->queue_tasks.start_loop();
 }
 
-void strata_context::terminate() {
+void strata_context::stop_loop() {
+    impl->stopping.store(true);
     impl->queue_tasks.terminate();
-    impl->queue_results.terminate();
+}
+
+void strata_context::terminate() {
+    impl->stopping = true;
+    if (impl->worker) {
+        impl->worker->quit();
+        impl->worker.reset();
+    }
     impl->engine.quit();
+    if (impl->mctx) {
+        mtmd_free(impl->mctx);
+        impl->mctx = nullptr;
+    }
     if (impl->model) {
         llama_model_free(impl->model);
         impl->model = nullptr;
@@ -1958,7 +2366,7 @@ void strata_context::init_routes(server_http_context & http) {
             {"chat_template", common_chat_templates_source(I->chat_params.tmpls.get())},
             {"chat_template_caps", caps},
             {"build_info", std::string(llama_build_info())},
-            {"engine", I->engine_is_poly ? "strata-poly" : "strata"},
+            {"engine", I->engine_name()},
         });
         return res;
     };
@@ -1966,12 +2374,51 @@ void strata_context::init_routes(server_http_context & http) {
     // a control token's text inside a message stays text (literals.hpp): marked before the template renders,
     // unmarked after, and the spans it covered are tokenized as text
     auto parse_chat = [I](json & body, std::vector<raw_buffer> & files, std::vector<std::pair<size_t, size_t>> & plain) {
+        if (I->engine_is_qwen4) {
+            auto kwargs = body.value("chat_template_kwargs", json::object());
+            // Common's generic default enables thinking. Qwen4 requires its boolean
+            // to agree with an explicit effort, including when a request overrides a server default.
+            if (!kwargs.contains("enable_thinking")) {
+                auto effort = body.value("reasoning_effort", kwargs.value("reasoning_effort", std::string()));
+                if (!effort.empty()) {
+                    body["chat_template_kwargs"]["enable_thinking"] = effort != "off" && effort != "none";
+                }
+            }
+        }
+        if (I->engine_is_hy4) {
+            auto kwargs = body.value("chat_template_kwargs", json::object());
+            std::string effort = json_value(body, "reasoning_effort", json_value(kwargs, "reasoning_effort", std::string()));
+            if (!kwargs.value("enable_thinking", true)) effort = "no_think";
+            if (!effort.empty()) {
+                body["reasoning_effort"] = hy4_effort(effort);
+                body["chat_template_kwargs"]["enable_thinking"] = body["reasoning_effort"] != "no_think";
+            }
+        }
         bool marked = false;
         if (body.contains("messages")) {
             json * tools = body.contains("tools") ? &body.at("tools") : nullptr;
             marked = I->literals.mark_request(body.at("messages"), tools);
         }
+        // The generic server translates effort "none" into enable_thinking=false.
+        // Inkling's template reads the effort itself and renders it as level zero.
+        const bool no_thinking = I->inkling_chat &&
+            strata_frontend::prepare_inkling_chat(body, I->params.default_template_kwargs);
         json data = oaicompat_chat_params_parse(body, I->chat_params, files);
+        if (I->inkling_chat && !I->params.force_pure_content_parser) {
+            auto tools = body.value("tools", json::array());
+            if (body.value("tool_choice", json("auto")) == "none") tools.clear();
+            auto format = body.contains("reasoning_format")
+                ? common_reasoning_format_from_name(body.at("reasoning_format").get<std::string>())
+                : I->chat_params.reasoning_format;
+            strata_frontend::inkling_chat_parser(data, tools, format != COMMON_REASONING_FORMAT_NONE);
+            // Open the text block for effort zero. With tools the first block may be a call.
+            if (no_thinking && tools.empty() && data.value("generation_prompt", std::string()).empty() &&
+                body.value("add_generation_prompt", true)) {
+                const std::string prefix = "<|message_model|><|content_text|>";
+                data["prompt"] = data.at("prompt").get<std::string>() + prefix;
+                data["generation_prompt"] = prefix;
+            }
+        }
         if (marked) {
             std::string prompt = data.at("prompt").get<std::string>();
             plain = I->literals.unmark(prompt);

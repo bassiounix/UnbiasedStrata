@@ -35,6 +35,8 @@ struct strata_context {
     bool load(common_params & params, std::string & err);
     // --picture-cache: how many pictures' encoded rows are kept for the turns that resend them (0: none); before load()
     void set_picture_cache(size_t entries, size_t bytes);
+    // --mmproj-swap: the GPU encoder (a worker process) only while pictures arrive, in VRAM the expert cache gives up
+    void set_mmproj_swap(const std::string & worker_exe, const std::string & vocab_gguf, int mib, int idle_s);
     // --prefix-file NAME (needs --slot-save-path DIR): the system prompt kept on disk. The first request with a new
     // long system prompt pins the engine's checkpoint at its end and the session is saved to DIR/NAME after the
     // answer; load() restores DIR/NAME, so after a restart a new chat starts reading after its system prompt.
@@ -47,8 +49,9 @@ struct strata_context {
     // turns: the running one is paused after MS of decoding when another waits (0: never paused); before load()
     void set_slice_ms(long long ms);
 
-    // Blocks the calling thread running the task loop until terminate().
+    // Stop the task loop and wake pending HTTP readers before joining the HTTP thread.
     void start_loop();
+    void stop_loop();
     void terminate();
 
     // Non-blocking: true once the engine process has exited; `why` names the signal or exit code.

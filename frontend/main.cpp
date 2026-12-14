@@ -8,6 +8,11 @@
 // defaults, --reasoning-format/--chat-template-kwargs/--jinja the chat handling. Options after `--` go to the engine
 // as they are; `--serve` is added. The engine's READY line gives the context size.
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <filesystem>
+#endif
+
 #include "strata_context.hpp"
 
 #include "arg.h"
@@ -32,31 +37,33 @@
 
 namespace {
 
-std::function<void(int)> shutdown_handler;
-std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+std::atomic<bool> shutdown_requested{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-void signal_handler(int signal) {
-    if (is_terminating.test_and_set()) {
-        std::fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        std::exit(1);
-    }
-    if (shutdown_handler) {
-        shutdown_handler(signal);
+void signal_handler(int) {
+    if (shutdown_requested.exchange(true)) {
+        std::_Exit(1);
     }
 }
 
 void usage() {
     std::fprintf(stderr,
-        "usage: unbiased-strata --engine <strata|strata-poly|path> -m <model.gguf> [llama-server options] -- <engine options>\n"
+        "usage: unbiased-strata --engine <strata|strata-poly|strata-poly-qwen4|strata-hy4|strata-ik2|strata-inkling|path> -m <model> [llama-server options] -- <engine options>\n"
         "\n"
         "  --engine PATH          the engine binary; a bare name is looked up beside this program\n"
-        "  -m, --model FILE       the GGUF the vocabulary and chat template are read from (no tensors are loaded)\n"
+        "  -m, --model FILE       vocabulary and chat template from a GGUF or a Hy4 or Inkling .strata text checkpoint\n"
         "  --host, --port, --api-key, --threads-http, --temp, --top-k, --top-p, --min-p, --reasoning-format,\n"
         "  --chat-template-kwargs, --alias ...   llama-server options (see llama-server --help)\n"
         "  --mmproj FILE          the model's vision projector: image_url parts are encoded in this process and\n"
-        "                         handed to the engine (Qwen family); on the CPU (--threads N) unless --mmproj-gpu\n"
+        "                         handed to the engine (Qwen or Inkling); on the CPU (--threads N) unless --mmproj-gpu\n"
         "  --mmproj-gpu           encode on the card: about 1 GB of VRAM plus work buffers, taken before the engine\n"
         "                         sizes its expert cache only if the encoder loads first; for cards with room\n"
+        "  --mmproj-swap WORKER   encode pictures on the card only while they arrive: the engine's expert cache gives up\n"
+        "                         VRAM for WORKER (strata-vision-worker, frontend/vision_worker.cpp) and takes it back\n"
+        "                         when no picture has come for a while. Needs --mmproj and --mmproj-swap-vocab\n"
+        "  --mmproj-swap-vocab F  a GGUF of the model whose vocabulary the worker's llama.cpp reads\n"
+        "  --mmproj-swap-mib N    the VRAM the cache gives up (default 1280)\n"
+        "  --mmproj-swap-idle S   seconds without a picture before the cache takes it back (default 120)\n"
         "  --picture-cache N      keep the encoded rows of the last N pictures (default 64, up to 1 GiB) so a chat\n"
         "                         that resends its pictures every turn encodes each once; 0 turns it off\n"
         "  --slot-save-path DIR   (llama-server's) POST /slots/0?action=save|restore {\"filename\": NAME} saves the\n"
@@ -82,6 +89,13 @@ void usage() {
 }
 
 std::string self_dir() {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> path(size);
+    if (_NSGetExecutablePath(path.data(), &size) != 0) return ".";
+    return std::filesystem::canonical(path.data()).parent_path().string();
+#else
     char buf[4096];
     const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) {
@@ -91,6 +105,7 @@ std::string self_dir() {
     std::string p(buf);
     const size_t slash = p.find_last_of('/');
     return slash == std::string::npos ? "." : p.substr(0, slash);
+#endif
 }
 
 bool file_exists(const std::string & p) {
@@ -111,6 +126,8 @@ int main(int argc, char ** argv) {
     std::vector<char *> llama_argv;
     bool mmproj_gpu = false; // the vision encoder on the card: only where the engine leaves room (a 48 GB card)
     long picture_cache = 64; // --picture-cache N: encoded pictures kept for the turns that resend them
+    std::string swap_worker, swap_vocab; // --mmproj-swap: the GPU encoder in a worker, in VRAM the expert cache lends
+    long swap_mib = 1280, swap_idle = 120;
     long long slice_ms = 8000; // --slice-ms MS: with --parallel, a turn's decoding time before another request's turn
     std::string prefix_file;               // --prefix-file NAME: the system prompt kept on disk (needs --slot-save-path)
     std::vector<std::string> system_tags;  // --system-tags-to-user a,b
@@ -134,6 +151,15 @@ int main(int argc, char ** argv) {
         }
         if (a == "--mmproj-gpu") {
             mmproj_gpu = true;
+            continue;
+        }
+        if (a == "--mmproj-swap" || a == "--mmproj-swap-vocab" || a == "--mmproj-swap-mib" || a == "--mmproj-swap-idle") {
+            if (i + 1 >= argc) { usage(); return 2; }
+            const std::string v = argv[++i];
+            if (a == "--mmproj-swap") swap_worker = v;
+            else if (a == "--mmproj-swap-vocab") swap_vocab = v;
+            else if (a == "--mmproj-swap-mib") swap_mib = std::strtol(v.c_str(), nullptr, 10);
+            else swap_idle = std::strtol(v.c_str(), nullptr, 10);
             continue;
         }
         if (a == "--prefix-file") {
@@ -198,7 +224,7 @@ int main(int argc, char ** argv) {
     // encoder runs on the CPU unless --mmproj-gpu asks for the card (upstream PolyStrata's choice as well)
     params.mmproj_use_gpu = mmproj_gpu;
     if (params.model.path.empty()) {
-        std::fprintf(stderr, "unbiased-strata: -m <model.gguf> is required (the vocabulary and chat template come from it)\n");
+        std::fprintf(stderr, "unbiased-strata: -m <model> is required (the vocabulary and chat template come from it)\n");
         return 2;
     }
     auto model_name = params.model.get_name();
@@ -211,6 +237,15 @@ int main(int argc, char ** argv) {
 
     strata_context ctx_server;
     ctx_server.set_picture_cache((size_t) picture_cache, (size_t) 1 << 30);
+    if (!swap_worker.empty()) {
+        if (params.mmproj.path.empty() || swap_vocab.empty() || !file_exists(swap_worker) || ::access(swap_vocab.c_str(), R_OK) != 0 ||
+            swap_mib < 256 || swap_idle < 1) {
+            std::fprintf(stderr, "unbiased-strata: --mmproj-swap needs --mmproj, an executable worker, --mmproj-swap-vocab FILE, "
+                                 "--mmproj-swap-mib >= 256 and --mmproj-swap-idle >= 1\n");
+            return 2;
+        }
+        ctx_server.set_mmproj_swap(swap_worker, swap_vocab, (int) swap_mib, (int) swap_idle);
+    }
     ctx_server.set_prefix_file(prefix_file);
     ctx_server.set_system_tags_to_user(system_tags);
     ctx_server.set_slice_ms(slice_ms);
@@ -234,6 +269,10 @@ int main(int argc, char ** argv) {
         SRV_INF("%s", "cleaning up before exit...\n");
         server_stream_session_manager_stop();
         ctx_http.stop();
+        ctx_server.stop_loop();
+        if (ctx_http.thread.joinable()) {
+            ctx_http.thread.join();
+        }
         ctx_server.terminate();
         llama_backend_free();
     };
@@ -247,17 +286,11 @@ int main(int argc, char ** argv) {
     if (!ctx_server.load(params, err)) {
         SRV_ERR("%s\n", err.c_str());
         clean_up();
-        if (ctx_http.thread.joinable()) {
-            ctx_http.thread.join();
-        }
         return 1;
     }
     ctx_http.is_ready.store(true);
     SRV_INF("listening on %s, context %lld tokens\n", ctx_http.listening_address.c_str(), ctx_server.n_ctx());
 
-    shutdown_handler = [&](int) {
-        ctx_server.terminate();
-    };
     struct sigaction sigint_action;
     sigint_action.sa_handler = signal_handler;
     sigemptyset(&sigint_action.sa_mask);
@@ -272,23 +305,22 @@ int main(int argc, char ** argv) {
     std::thread supervisor([&]() {
         std::string why;
         while (!stop_supervisor) {
-            if (ctx_server.engine_exited(why)) {
+            if (shutdown_requested.load()) {
+                ctx_server.stop_loop();
+            } else if (ctx_server.engine_exited(why)) {
                 SRV_ERR("%s; shutting down so the service manager can restart\n", why.c_str());
                 engine_died = true;
-                ctx_server.terminate();
-                return;
+                shutdown_requested = true;
+                ctx_server.stop_loop();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
 
-    ctx_server.start_loop(); // blocks until terminate()
+    ctx_server.start_loop(); // blocks until stop_loop()
 
     stop_supervisor = true;
     supervisor.join();
     clean_up();
-    if (ctx_http.thread.joinable()) {
-        ctx_http.thread.join();
-    }
     return engine_died ? 1 : 0;
 }
