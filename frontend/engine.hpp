@@ -57,8 +57,10 @@ struct EngineLine {
     enum Kind { NONE, TOKEN, PP, RESUME, REUSED, DONE, ERR, INFO, OTHER, EOF_ } kind = NONE;
     std::string raw;
     int32_t token = -1;
-    // PP <done> <total> [<ms> <tok/s>]
+    // PP <done> <total> [<ms> <tok/s>]: the position reached, the prompt's size, the time since the read started and
+    // the rate of the tokens read so far (0 when the engine leaves them out)
     long long pp_done = 0, pp_total = 0;
+    double pp_ms = 0, pp_rate = 0;
     // RESUME <n> / REUSED <n>
     long long n = 0;
     // DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> [<drafts_accepted> <drafts_offered> <reused> ...]
@@ -421,7 +423,7 @@ private:
             out.finish = got >= 5 ? finish : "stop";
         } else if (line.rfind("PP ", 0) == 0) {
             out.kind = EngineLine::PP;
-            std::sscanf(line.c_str(), "PP %lld %lld", &out.pp_done, &out.pp_total);
+            std::sscanf(line.c_str(), "PP %lld %lld %lf %lf", &out.pp_done, &out.pp_total, &out.pp_ms, &out.pp_rate);
         } else if (line.rfind("RESUME ", 0) == 0) {
             out.kind = EngineLine::RESUME;
             out.n = std::atoll(line.c_str() + 7);

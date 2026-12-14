@@ -86,6 +86,8 @@ struct Slot {
     llama_tokens         emitted;          // every token the engine sent for this request
     int64_t              n_sent = 0;       // the prompt size of the current turn's GEN (DONE must report it)
     int64_t              slice_from_ms = 0; // the current turn's first token (0: still reading)
+    int32_t              turn_gen_from = 0; // stats.n_gen when the current turn started (its decode speed counts from it)
+    int64_t              speed_said_ms = 0; // the last decode-speed line for this request (SPEED_EVERY_MS)
     int64_t              last_result_ms = 0; // the last result sent to its HTTP thread (wake_readers)
 
     std::string  generated_text;
@@ -280,6 +282,12 @@ struct strata_context_impl {
     // another (as without --parallel, but with their streams open) until this time.
     int64_t           turns_off_until_ms = 0;
     static constexpr int64_t TURNS_OFF_MS = 5 * 60 * 1000;
+    // the speeds in the log: a prompt read that has taken PROMPT_SPEED_AFTER_MS says its progress after its chunks (a
+    // line per PROMPT_SPEED_GAP_MS at most), a long answer its decode speed every SPEED_EVERY_MS, and every request
+    // both speeds when it ends
+    static constexpr int64_t PROMPT_SPEED_AFTER_MS = 2000;
+    static constexpr int64_t SPEED_EVERY_MS        = 10000;
+    static constexpr int64_t PROMPT_SPEED_GAP_MS   = 5000;  // at most one prompt line per 5 s
 
     int inflight() const {
         return (slot.active() ? 1 : 0) + (int) ready.size();
@@ -749,6 +757,7 @@ struct strata_context_impl {
         slot.turns        += 1;
         slot.n_sent        = (int64_t) ids.size();
         slot.slice_from_ms = 0;
+        slot.turn_gen_from = (int32_t) slot.stats.n_gen;
         if (slot.turns == 1) {
             slot.stats.update_prompt_start();   // the time to the first token counts from here, not from admission
             SRV_INF("task %d: %s prompt=%d n_predict=%d\n", t.id, header.c_str(), t.n_tokens(), slot.n_predict);
@@ -1307,6 +1316,12 @@ struct strata_context_impl {
                 break;
 
             case EngineLine::PP:
+                if (line.pp_ms >= PROMPT_SPEED_AFTER_MS && !slot.cancelled &&
+                    Engine::now_ms() - slot.speed_said_ms >= PROMPT_SPEED_GAP_MS) {
+                    slot.speed_said_ms = Engine::now_ms();   // (the prompt's last tokens come in small pieces)
+                    SRV_INF("task %d: prompt: %lld of %lld tokens, %.1f tok/s, %.1f s so far\n", slot.task->id, line.pp_done,
+                            line.pp_total, line.pp_rate, line.pp_ms / 1000.0);
+                }
                 if (slot.turns == 1 && !slot.cancelled && slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, completion_token_output{}, /* is_progress */ true, false, line.pp_done);
                 }
@@ -1357,6 +1372,14 @@ struct strata_context_impl {
         }
         if (slot.slice_from_ms == 0) {
             slot.slice_from_ms = Engine::now_ms();   // this turn's slice counts from its first token
+            slot.speed_said_ms = slot.slice_from_ms;
+        } else if (Engine::now_ms() - slot.speed_said_ms >= SPEED_EVERY_MS) {
+            // the tokens after this turn's first, over the time since it came (the first one ends the prompt read)
+            const int64_t now = Engine::now_ms();
+            const int32_t n   = (int32_t) slot.stats.n_gen - slot.turn_gen_from;
+            slot.speed_said_ms = now;
+            SRV_INF("task %d: decode: %d tokens so far, %.1f tok/s\n", slot.task->id, (int) slot.stats.n_gen,
+                    1000.0 * n / (double) (now - slot.slice_from_ms));
         }
         if (max_inflight > 1) {
             slot.emitted.push_back(tok);
@@ -1433,6 +1456,12 @@ struct strata_context_impl {
         // the engine's own clock: prompt and decode times as it measured them
         SRV_INF("task %d: DONE produced=%lld prompt=%lld prompt_ms=%.1f decode_ms=%.1f finish=%s drafts=%lld/%lld reused=%lld\n",
                 t.id, d.produced, d.prompt_n, d.prompt_ms, d.decode_ms, d.finish.c_str(), d.draft_accepted, d.draft_offered, d.reused);
+        {
+            const long long read = std::max(0LL, d.prompt_n - d.reused);
+            SRV_INF("task %d: speed: prompt %lld tokens read in %.1f s (%.1f tok/s, %lld reused), %lld generated in %.1f s "
+                    "(%.1f tok/s)\n", t.id, read, d.prompt_ms / 1000.0, d.prompt_ms > 0 ? 1000.0 * read / d.prompt_ms : 0.0,
+                    d.reused, d.produced, d.decode_ms / 1000.0, d.decode_ms > 0 ? 1000.0 * d.produced / d.decode_ms : 0.0);
+        }
 
         if (d.prompt_n != slot.n_sent) {
             // the engine answered for another prompt: never pass that off as this request's reply
