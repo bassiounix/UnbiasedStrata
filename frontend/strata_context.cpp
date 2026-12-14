@@ -558,9 +558,7 @@ struct strata_context_impl {
     // mirrors update_slots in server-context.cpp: called by the queue after each round of tasks
     void update_slots() {
         if (!slot.active()) {
-            if (worker && Engine::now_ms() - swap_last_ms.load() >= (int64_t) swap_idle_s * 1000) {
-                swap_down("no picture for " + std::to_string(swap_idle_s) + " s");
-            }
+            swap_down_if_idle();
             return;
         }
         // keep the loop coming back while a request runs
@@ -763,6 +761,11 @@ struct strata_context_impl {
 
     // the oldest request in flight that is not on the engine takes it
     void run_next() {
+        if (!slot.active() && !ready.empty()) {
+            // with --parallel the engine is idle only here, between turns, while requests keep coming: the GPU encoder
+            // past its idle time gives the expert cache its VRAM back now, not when the last request in flight ends
+            swap_down_if_idle();
+        }
         while (!slot.active() && !ready.empty()) {
             slot = std::move(ready.front());
             ready.pop_front();
@@ -1096,7 +1099,8 @@ struct strata_context_impl {
         }
     }
 
-    // The worker running in VRAM the engine gave back. Called between requests (launch), so the engine is idle.
+    // The worker running in VRAM the engine gave back. Called from run_turn, between requests or --parallel turns, so the
+    // engine is idle.
     bool swap_up(std::string & err) {
         if (worker && worker->alive()) {
             return true;
@@ -1133,6 +1137,14 @@ struct strata_context_impl {
         LOG_INF("vision swap: the expert cache gave %d MiB in %lld ms (%s); the GPU encoder started in %lld ms\n", swap_mib,
                 (long long) (t1 - t0), reply.c_str(), (long long) (Engine::now_ms() - t1));
         return true;
+    }
+
+    // --mmproj-swap-idle seconds without a picture: the worker stops. Only while the engine is idle (between requests
+    // or turns), as CACHE needs.
+    void swap_down_if_idle() {
+        if (worker && Engine::now_ms() - swap_last_ms.load() >= (int64_t) swap_idle_s * 1000) {
+            swap_down("no picture for " + std::to_string(swap_idle_s) + " s");
+        }
     }
 
     // The worker stopped (its exit frees its VRAM) and the expert cache at its full size again. The engine must be
